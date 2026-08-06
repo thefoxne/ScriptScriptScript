@@ -3,7 +3,7 @@
 // @namespace    http://tampermonkey.net/
 // @version      1.5
 // @description  dán template Create New Pool Edit Pool
-// @author       thefoxne
+// @author       someone
 // @match        *://*.donmai.us/pools*
 // @grant        none
 // ==/UserScript==
