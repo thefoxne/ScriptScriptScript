@@ -2,7 +2,7 @@
 // @name               pool to read
 // @namespace          https://greasyfork.org/
 // @version            3.0.0
-// @description        ai slop
+// @author             someone
 // @match              http*://*.donmai.us/posts/*
 // @grant              none
 // ==/UserScript==
