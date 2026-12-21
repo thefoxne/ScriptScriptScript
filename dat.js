@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord - Danbooru Artist
 // @namespace    discord-artist-Tags
-// @version      2.6.0
+// @version      4.1.0
 // @description  Shows Danbooru artist names next to Discord usernames and server names
 // @match        https://discord.com/*
 // @match        https://ptb.discord.com/*
@@ -19,33 +19,45 @@
 (() => {
   'use strict';
   const BASE = 'https://danbooru.donmai.us';
-  const TTL = 7 * 24 * 3600 * 1000;
+  const TTL = 7 * 864e5;
+  const page = unsafeWindow;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const cache = GM_getValue('cache', {});
   const inv = GM_getValue('inv', { t: 0, codes: {} });
   const resolved = GM_getValue('resolved', {});
+  const guilds = {};
   const queue = new Set();
-  let lastError = '';
-  let working = false;
+  const failed = new Map();
+  let working = false, batchOK = true, saveTimer = 0, scanTimer = 0, header = null, lastError = '';
 
-  const getJSON = (params) => new Promise((resolve, reject) => {
+  const query = (q, extra) => new Promise((resolve, reject) => {
+    const params = { 'search[url_matches]': q, only: 'id,name,is_deleted,urls[url]', limit: 1000, ...extra };
     GM_xmlhttpRequest({
-      url: `${BASE}/artists.json?${new URLSearchParams(params)}`, method: 'GET', timeout: 30000,
+      url: `${BASE}/artists.json?${new URLSearchParams(params)}`,
+      timeout: 30000,
       fetch: true,
       cookiePartition: { topLevelSite: 'https://donmai.us' },
       onload: (r) => {
         if (r.status !== 200) return reject(new Error(`HTTP ${r.status} ${r.responseText.slice(0, 200)}`));
-        try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); }
+        try { resolve(JSON.parse(r.responseText).filter((a) => !a.is_deleted)); } catch (e) { reject(e); }
       },
       onerror: () => reject(new Error('Network error')),
       ontimeout: () => reject(new Error('Request timed out')),
     });
   });
 
-  const failed = new Map();
-  let batchOK = true;
-  let saveTimer = null;
+  const pairs = (rows, id) => rows.filter((a) => a.urls.some((u) => u.url.includes(id))).map((a) => [a.id, a.name]);
+
+  function report(e) {
+    lastError = String(e.message || e);
+    console.warn('[Danbooru]', lastError);
+  }
+
+  function store(ids, rows) {
+    for (const id of ids) cache[id] = { t: Date.now(), a: pairs(rows, id) };
+    saveTimer ||= setTimeout(() => { saveTimer = 0; GM_setValue('cache', cache); }, 1000);
+  }
 
   function lookup(id) {
     const hit = cache[id];
@@ -56,17 +68,6 @@
     return hit?.a;
   }
 
-  function store(id, rows) {
-    cache[id] = { t: Date.now(), a: rows.filter((r) => !r.is_deleted).map((r) => [r.id, r.name]) };
-    saveTimer ||= setTimeout(() => { saveTimer = null; GM_setValue('cache', cache); }, 1000);
-  }
-
-  function fail(ids, e) {
-    lastError = String(e.message || e);
-    console.warn('[Danbooru]', ids.join(','), lastError);
-    ids.forEach((id) => failed.set(id, Date.now()));
-  }
-
   async function work() {
     if (working) return;
     working = true;
@@ -75,52 +76,60 @@
       const ids = [...queue].slice(0, batchOK ? 40 : 3);
       if (batchOK) {
         try {
-          const rows = await getJSON({ 'search[url_matches]': `/(${ids.join('|')})/`,
-            only: 'id,name,is_deleted,urls[url]', limit: '1000' });
-          ids.forEach((id) => store(id, rows.filter((r) => r.urls.some((u) => u.url.includes(id)))));
+          store(ids, await query(`/(${ids.join('|')})/`));
         } catch (e) {
           batchOK = false;
-          console.warn('[Danbooru] batch lookup failed:', e.message);
+          report(e);
           continue;
         }
       } else {
-        await Promise.all(ids.map((id) =>
-          getJSON({ 'search[url_matches]': id, only: 'id,name,is_deleted' })
-            .then((rows) => store(id, rows), (e) => fail([id], e))));
+        await Promise.all(ids.map((id) => query(id).then((rows) => store([id], rows), (e) => {
+          failed.set(id, Date.now());
+          report(e);
+        })));
       }
       ids.forEach((id) => queue.delete(id));
-      scan();
+      schedule();
       if (queue.size) await sleep(batchOK ? 500 : 1000);
     }
     working = false;
   }
 
-  async function loadInvites() {
-    if (Date.now() - inv.t < TTL) return;
-    const codes = {};
-    for (let page = 1; page <= 100; page++) {
-      const rows = await getJSON({ 'search[url_matches]': 'discord.gg', only: 'id,name,is_deleted,urls[url]', limit: '200', page });
-      if (!rows.length) break;
-      for (const r of rows) {
-        if (r.is_deleted) continue;
-        for (const { url } of r.urls || []) {
-          const code = url.match(/discord\.gg\/([\w-]+)/i)?.[1];
-          if (code) (codes[code] ||= []).push([r.id, r.name]);
-        }
-      }
-      await sleep(1500);
+  function guildArtists(id) {
+    if (!guilds[id]) {
+      guilds[id] = [];
+      query(id).then(
+        (rows) => { guilds[id] = pairs(rows, id); schedule(); },
+        (e) => { report(e); setTimeout(() => { delete guilds[id]; schedule(); }, 30000); },
+      );
     }
-    Object.assign(inv, { t: Date.now(), codes });
-    GM_setValue('inv', inv);
+    const all = new Map(guilds[id]);
+    for (const code in inv.codes) {
+      if (resolved[code] === id) for (const [a, name] of inv.codes[code]) all.set(a, name);
+    }
+    return [...all];
   }
 
-  async function resolveInvites() {
-    for (const code of Object.keys(inv.codes)) {
-      if (code in resolved) continue;
+  async function syncInvites() {
+    if (Date.now() - inv.t > TTL) {
+      const codes = {};
+      for (let n = 1; n <= 100; n++) {
+        const rows = await query('discord.gg', { limit: 200, page: n });
+        if (!rows.length) break;
+        for (const a of rows) {
+          for (const { url } of a.urls) {
+            const code = url.match(/discord\.gg\/([\w-]+)/i)?.[1];
+            if (code) (codes[code] ||= []).push([a.id, a.name]);
+          }
+        }
+        await sleep(1500);
+      }
+      GM_setValue('inv', Object.assign(inv, { t: Date.now(), codes }));
+    }
+    for (const code of Object.keys(inv.codes).filter((c) => !(c in resolved))) {
       const r = await fetch(`/api/v9/invites/${encodeURIComponent(code)}`, { credentials: 'omit' });
       if (r.status === 429) {
-        const body = await r.json().catch(() => ({}));
-        await sleep((body.retry_after || 60) * 1000);
+        await sleep(((await r.json().catch(() => ({}))).retry_after || 60) * 1000);
         continue;
       }
       if (r.ok) resolved[code] = (await r.json()).guild?.id || '';
@@ -130,74 +139,66 @@
     }
   }
 
-  function guildArtists(id) {
-    const list = [...(lookup(id) || [])];
-    for (const [code, artists] of Object.entries(inv.codes)) {
-      if (resolved[code] !== id) continue;
-      for (const a of artists) if (!list.some((x) => x[0] === a[0])) list.push(a);
-    }
-    return list;
-  }
-
   function fromFiber(el, pick) {
-    const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-    let f = key && el[key];
+    let f = el[Object.keys(el).find((k) => k.startsWith('__reactFiber$'))];
     for (let i = 0; f && i < 60; i++, f = f.return) {
-      const id = f.memoizedProps && pick(f.memoizedProps);
-      if (id) return id;
+      const value = f.memoizedProps && pick(f.memoizedProps);
+      if (value) return value;
     }
     return null;
   }
   const userId = (p) => p.user?.id || p.author?.id || p.message?.author?.id;
   const replyId = (p) => p.referencedMessage?.message?.author?.id;
-
-  GM_addStyle(`
-    .dbr-artist { margin-left: .25em; font: inherit; color: #7dd3fc; -webkit-text-fill-color: #7dd3fc; cursor: pointer; white-space: nowrap; }
-    .dbr-artist:hover { text-decoration: underline; }
-  `);
+  const avatarId = (src) => src?.match(/(?:avatars|users)\/(\d{15,21})\//)?.[1];
 
   function setBadge(el, artists) {
     let badge = el.querySelector(':scope > .dbr-artist');
     if (!artists?.length) return badge?.remove();
-    const sig = artists.map((a) => a[0]).join(',');
+    const sig = artists.map((a) => a[0]).join();
     if (badge?.dataset.sig === sig) return;
     badge?.remove();
-    const nameEl = el.id?.startsWith('message-username-') ? el.firstElementChild : null;
-    badge = document.createElement('span');
+    badge = page.document.createElement('span');
     badge.className = 'dbr-artist';
     badge.dataset.sig = sig;
     badge.textContent = `(${artists.slice(0, 3).map((a) => a[1].replace(/_/g, ' ')).join(', ')}${artists.length > 3 ? ', …' : ''})`;
     badge.title = 'Open Danbooru page';
-    badge.addEventListener('click', (e) => {
+    badge.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      window.open(`${BASE}/artists/${artists[0][0]}`, '_blank', 'noopener');
-    });
-    if (nameEl) {
-      nameEl.after(badge);
-    } else el.append(badge);
+      page.open(`${BASE}/artists/${artists[0][0]}`, '_blank', 'noopener');
+    };
+    if (el.id?.startsWith('message-username-') && el.firstElementChild) el.firstElementChild.after(badge);
+    else el.append(badge);
   }
 
-  const USER_SELECTORS = [
+  const USERS = [
     '[id^="message-username-"]',
     '[class*="repliedMessage"] [class*="username"]',
     '[class*="members"] [class*="name"] > [class*="username"]',
     '[class*="members"] [class*="name"] > [class*="name"]',
     '[class*="privateChannels"] [class*="name"] > [class*="overflow"]',
     '[class*="voiceUser"] [class*="username"]',
-  ].join(',');
-  const GUILD_SELECTORS = [
-    '[class*="sidebarList"] header h2',
-    'nav header h2',
-    'nav [class*="header"] h2',
-    'nav [class*="header"] h1',
-  ];
+  ].join();
+
+  function scanUsers(doc) {
+    for (const el of doc.querySelectorAll(USERS)) {
+      const message = el.id?.startsWith('message-username-');
+      if (!message && el.querySelector('[class*="username"]')) {
+        setBadge(el, null);
+        continue;
+      }
+      let id = fromFiber(el, el.closest('[class*="repliedMessage"]') ? replyId : userId);
+      if (!id && message) id = avatarId(el.closest('li')?.querySelector('img[class*="avatar"]:not([class*="reply" i])')?.src);
+      setBadge(el, id && lookup(id));
+    }
+  }
+
+  const ownText = (el) => [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim();
 
   function bigName(box) {
     let best = null, size = 17.9;
     for (const el of box.querySelectorAll('h1, h2, div, span')) {
-      if (el.classList.contains('dbr-artist')) continue;
-      if (![...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) continue;
+      if (el.classList.contains('dbr-artist') || !ownText(el)) continue;
       const fs = parseFloat(getComputedStyle(el).fontSize);
       if (fs > size) { best = el; size = fs; }
     }
@@ -206,8 +207,8 @@
 
   function scanProfiles(doc) {
     for (const img of doc.querySelectorAll('img[src*="/avatars/"]')) {
-      if (img.width < 60 && img.getBoundingClientRect().width < 60) continue;
-      const id = img.src.match(/(?:avatars|users)\/(\d{15,21})\//)?.[1];
+      if (img.width < 60) continue;
+      const id = avatarId(img.src);
       if (!id) continue;
       let box = img.parentElement, name = null;
       for (let i = 0; box && i < 9 && !name; i++, box = box.parentElement) name = bigName(box);
@@ -215,47 +216,89 @@
     }
   }
 
-  function scan() {
-    const doc = unsafeWindow.document;
-    for (const el of doc.querySelectorAll(USER_SELECTORS)) {
-      if (!el.id?.startsWith('message-username-') && el.querySelector('[class*="username"]')) {
-        el.querySelector(':scope > .dbr-artist')?.remove();
-        continue;
-      }
-      const isReply = el.closest('[class*="repliedMessage"]');
-      let id = fromFiber(el, isReply ? replyId : userId);
-      if (!id && el.id?.startsWith('message-username-')) {
-        const src = el.closest('li')?.querySelector('img[class*="avatar"]:not([class*="reply" i])')?.src || '';
-        id = src.match(/(?:\/avatars\/|\/users\/)(\d{15,21})\//)?.[1];
-      }
-      setBadge(el, id && lookup(id));
-    }
-    scanProfiles(doc);
-    const guildId = location.pathname.match(/^\/channels\/(\d+)/)?.[1];
-    const header = GUILD_SELECTORS.map((s) => doc.querySelector(s)).find(Boolean);
-    if (header) setBadge(header, guildId && guildArtists(guildId));
+  const currentGuild = () => location.pathname.match(/^\/channels\/(\d+)/)?.[1];
+
+  function inSidebar(el) {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.left > 50 && r.left < 200 && r.top > 30 && r.top < 110;
   }
 
-  let timer = null;
-  new MutationObserver(() => {
-    timer ||= setTimeout(() => { timer = null; scan(); }, 100);
-  }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  function findHeader(doc, guildId) {
+    const names = new Set(document.title.split(/ \| | - /).map((t) => t.trim())
+      .filter((t) => t && !t.startsWith('#') && !t.endsWith('Discord')));
+    for (const el of doc.querySelectorAll('[data-list-item-id^="channels___"]')) {
+      const name = fromFiber(el, (p) => p.guild?.id === guildId && p.guild.name);
+      if (name) { names.add(name.trim()); break; }
+    }
+    if (header?.isConnected && names.has(ownText(header)) && inSidebar(header)) return header;
+    const walker = doc.createTreeWalker(doc.body, 4);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (names.has(n.textContent.trim()) && inSidebar(n.parentElement)) return n.parentElement;
+    }
+    return null;
+  }
+
+  function scanGuild(doc) {
+    const guildId = currentGuild();
+    const artists = guildId ? guildArtists(guildId) : [];
+    const found = artists.length ? findHeader(doc, guildId) : null;
+    header = found;
+    placeGuildBadge(doc, artists);
+  }
+
+  function placeGuildBadge(doc, artists) {
+    let host = doc.querySelector('.dbr-guild');
+    if (!header) return host?.remove();
+    let box = header.closest('[role="button"]');
+    if (!box) {
+      box = header;
+      while (box.parentElement && !box.querySelector('svg')) box = box.parentElement;
+    }
+    if (box.nextElementSibling !== host || !host) {
+      host?.remove();
+      host = doc.createElement('span');
+      host.className = 'dbr-guild';
+      box.after(host);
+    }
+    const { fontSize, fontWeight } = getComputedStyle(header);
+    Object.assign(host.style, { fontSize, fontWeight });
+    setBadge(host, artists);
+  }
+
+  function scan() {
+    scanTimer = 0;
+    const doc = page.document;
+    scanUsers(doc);
+    scanProfiles(doc);
+    scanGuild(doc);
+  }
+
+  function schedule() {
+    scanTimer ||= setTimeout(scan, 150);
+  }
+
+  GM_addStyle(`
+    .dbr-artist { margin-left: .25em; font: inherit; color: #7dd3fc; -webkit-text-fill-color: #7dd3fc; cursor: pointer; white-space: nowrap; }
+    .dbr-guild { align-self: center; margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dbr-artist:hover { text-decoration: underline; }
+  `);
 
   GM_registerMenuCommand('Refresh all lookups', () => {
-    for (const k of Object.keys(cache)) delete cache[k];
+    for (const map of [cache, guilds]) for (const key in map) delete map[key];
     GM_setValue('cache', cache);
-    scan();
+    batchOK = true;
+    schedule();
   });
-  GM_registerMenuCommand('Diagnostics', () => {
-    const els = [...unsafeWindow.document.querySelectorAll('[id^="message-username-"]')];
-    const ids = els.map((el) => fromFiber(el, userId)).filter(Boolean);
-    alert([
-      'IDs looked up: ' + Object.keys(cache).length + ', pending: ' + queue.size,
-      'Last error: ' + (lastError || 'none'),
-      'Names in chat: ' + els.length + ', IDs read: ' + ids.length,
-      'IDs found on Danbooru: ' + ([...new Set(ids)].filter((i) => cache[i]?.a.length).join(', ') || 'none'),
-    ].join('\n'));
-  });
-  scan();
-  loadInvites().then(resolveInvites).catch((e) => console.warn('[Danbooru] invite links:', e.message));
+
+  GM_registerMenuCommand('Diagnostics', () => alert([
+    'IDs looked up: ' + Object.keys(cache).length + ', pending: ' + queue.size,
+    'Server: ' + currentGuild() + ', artists: ' + (guilds[currentGuild()]?.length ?? 0),
+    'Server name element: ' + (header ? 'found' : 'not found'),
+    'Last error: ' + (lastError || 'none'),
+  ].join('\n')));
+
+  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true });
+  schedule();
+  syncInvites().catch(report);
+})();
 })();
