@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Discord - Danbooru Artist
-// @namespace    discord-artist-Tags
-// @version      4.1.0
+// @name         Discord - Danbooru Artist Names
+// @namespace    discord-danbooru-artist-en
+// @version      4.2.0
 // @description  Shows Danbooru artist names next to Discord usernames and server names
 // @match        https://discord.com/*
 // @match        https://ptb.discord.com/*
@@ -21,6 +21,7 @@
   const BASE = 'https://danbooru.donmai.us';
   const TTL = 7 * 864e5;
   const page = unsafeWindow;
+  const SESSION = Date.now();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const cache = GM_getValue('cache', {});
@@ -55,13 +56,13 @@
   }
 
   function store(ids, rows) {
-    for (const id of ids) cache[id] = { t: Date.now(), a: pairs(rows, id) };
+    for (const id of ids) cache[id] = { t: Date.now(), s: SESSION, a: pairs(rows, id) };
     saveTimer ||= setTimeout(() => { saveTimer = 0; GM_setValue('cache', cache); }, 1000);
   }
 
   function lookup(id) {
     const hit = cache[id];
-    if ((!hit || Date.now() - hit.t > TTL) && !(Date.now() - failed.get(id) < 30000)) {
+    if ((!hit || Date.now() - hit.t > TTL || (!hit.a.length && hit.s !== SESSION)) && !(Date.now() - failed.get(id) < 30000)) {
       queue.add(id);
       work();
     }
@@ -300,5 +301,4 @@
   new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true });
   schedule();
   syncInvites().catch(report);
-})();
 })();
