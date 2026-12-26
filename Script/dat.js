@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord - Danbooru Artist Names
 // @namespace    discord-danbooru-artist-en
-// @version      4.2.0
+// @version      4.3.0
 // @description  Shows Danbooru artist names next to Discord usernames and server names
 // @match        https://discord.com/*
 // @match        https://ptb.discord.com/*
@@ -12,7 +12,11 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_addStyle
 // @grant        unsafeWindow
+// @grant        GM_info
 // @connect      danbooru.donmai.us
+// @connect      raw.githubusercontent.com
+// @updateURL    https://raw.githubusercontent.com/thefoxne/ScriptScriptScript/main/Script/dat.js
+// @downloadURL  https://raw.githubusercontent.com/thefoxne/ScriptScriptScript/main/Script/dat.js
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -21,6 +25,7 @@
   const BASE = 'https://danbooru.donmai.us';
   const TTL = 7 * 864e5;
   const page = unsafeWindow;
+  const UPDATE_URL = 'https://raw.githubusercontent.com/thefoxne/ScriptScriptScript/main/Script/dat.js';
   const SESSION = Date.now();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -283,6 +288,36 @@
     .dbr-guild { align-self: center; margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .dbr-artist:hover { text-decoration: underline; }
   `);
+
+  const newer = (a, b) => {
+    const x = a.split('.').map(Number), y = b.split('.').map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+    }
+    return false;
+  };
+
+  function checkUpdate(manual) {
+    GM_xmlhttpRequest({
+      url: `${UPDATE_URL}?t=${Date.now()}`,
+      timeout: 15000,
+      onload: (r) => {
+        const latest = r.responseText.match(/@version\s+([\d.]+)/)?.[1];
+        const current = GM_info.script.version;
+        if (r.status !== 200 || !latest) return manual && alert('Could not check for updates.');
+        GM_setValue('lastCheck', Date.now());
+        if (!newer(latest, current)) return manual && alert('You are on the latest version (' + current + ').');
+        const text = 'New version available ' + latest + '. You are using ' + current;
+        if (UPDATE_URL.endsWith('.user.js') && confirm(text + '. Open the install page?')) page.open(UPDATE_URL, '_blank');
+        else if (!UPDATE_URL.endsWith('.user.js')) alert(text + '. Tampermonkey will update it automatically, or use Dashboard → Utilities to update now.');
+      },
+      onerror: () => manual && alert('Could not check for updates.'),
+      ontimeout: () => manual && alert('Could not check for updates.'),
+    });
+  }
+
+  GM_registerMenuCommand('Check for updates', () => checkUpdate(true));
+  if (Date.now() - GM_getValue('lastCheck', 0) > 864e5) checkUpdate(false);
 
   GM_registerMenuCommand('Refresh all lookups', () => {
     for (const map of [cache, guilds]) for (const key in map) delete map[key];
